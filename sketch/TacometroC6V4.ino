@@ -34,6 +34,7 @@
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
 #include <BLESecurity.h>
+#include "host/ble_gap.h"   // NimBLE: estado de cifrado de la conexion
 #include <esp_mac.h>
 
 #if !defined(CONFIG_IDF_TARGET_ESP32C6)
@@ -81,6 +82,16 @@ uint8_t  gpsDia  = 0;
 uint8_t  gpsMes  = 0;
 uint16_t gpsAnio = 0;
 bool    gpsFix  = false;
+
+// --- HORA DEL SISTEMA (UTC) ---
+// Se separa de la posicion: puede haber hora valida sin fix. La fuente es el
+// GPS cuando llega hora fresca; si no, el RTC DS3231 del bus I2C, que a su vez
+// se sincroniza con el GPS cuando lo hay. calcularHoraLocal() parte de aqui.
+enum FuenteHora : uint8_t { HORA_NINGUNA, HORA_RTC, HORA_GPS };
+FuenteHora fuenteHora = HORA_NINGUNA;
+bool horaValida = false;
+int  utcAnio = 0, utcMes = 0, utcDia = 0, utcHora = 0, utcMin = 0, utcSeg = 0;
+bool rtcPresente = false;
 
 // --- HORA LOCAL (España) ---
 int localDia = 0, localMes = 0, localAnio = 0;
@@ -365,7 +376,7 @@ char notaPrueba[MAX_NOTA + 1]     = "";
 // FW_VERSION la cambias tu en cada version publicada; PROTO_VERSION solo
 // cuando el formato de las respuestas JSON deje de ser compatible, para que
 // la webapp pueda avisar en vez de fallar de forma rara.
-#define FW_VERSION    "1.5.0"
+#define FW_VERSION    "1.6.0"
 #define PROTO_VERSION 1
 #define MAX_ID_DISP   20
 char idDispositivo[MAX_ID_DISP + 1] = "";
@@ -759,68 +770,109 @@ void TecladoBLE::desconectar() {
 // =====================================================================
 
 // =====================================================================
-//  MANDO BLE MUZHTEN (dos botones de accion + cruceta)
+//  MANDO BLE "AB Shutter3" (disparador de camara para movil, dos botones)
 // =====================================================================
-// Verificado el 17/09/2026. Se anuncia como teclado HID (appearance 0x03C1)
-// pero en su modo actual los botones no envian teclas:
-//   - Boton 1: un toque en un punto fijo del informe de digitalizador (ID 4):
-//       03 F5 C1 12 y, acto seguido, 02 F5 C1 12 (dedo en X=501, Y=300).
-//   - Boton 2: informe multimedia (ID 2): 01 00 o 02 00 (alterna volumen +/-,
-//       da igual cual) y acto seguido 00 00.
-//   - Cruceta: deslizamientos de dedo por el mismo informe ID 4. De momento
-//       NO se usa: se ignora todo gesto que no sea el toque del boton 1.
+// Se anuncia como "AB Shutter3" y es un dispositivo HID sobre GATT. Con el
+// movil, el boton GRANDE sube el volumen y el PEQUEÑO lo baja: son los usos
+// Consumer Control 0xE9 (Volume Increment) y 0xEA (Volume Decrement).
+//   Boton GRANDE (volumen +)  -> ROJO
+//   Boton PEQUEÑO (volumen -) -> AZUL
 //
-// IMPORTANTE: el mando NO transmite cuanto dura la pulsacion. Por larga que
-// sea fisicamente, envia "pulsado" y "soltado" seguidos. Por eso:
-//   Boton 1                 -> ROJO   (pulsacion virtual de 150 ms)
-//   Boton 2, un clic        -> AZUL corto (150 ms), emitido al cerrar la
-//                              ventana de doble clic, o sea con ~350 ms de retardo
-//   Boton 2, dos clics      -> AZUL largo (750 ms, por encima del umbral de
-//      en menos de 350 ms      leerAzul(), que asi la clasifica como larga)
+// Como hay variantes de este mando con informes distintos, no se asume un
+// formato fijo: al conectar se lee el Report Map (0x2A4B) y se localiza en
+// que informe y en que bits van los usos 0xE9/0xEA. Si el mapa no se puede
+// interpretar se usa una heuristica (valor de 16 bits 0xE9/0xEA o mapa de
+// bits con bit0 = subir y bit1 = bajar).
+//
+// Pulsacion larga del AZUL: si el mando informa de cuanto se mantiene
+// pulsado (pulsado ... soltado), basta con mantenerlo. Si envia "pulsado" y
+// "soltado" seguidos por larga que sea la pulsacion, se usa el doble clic:
+//   un clic                 -> AZUL corto (emitido al cerrar la ventana de
+//                              doble clic, ~350 ms de retardo)
+//   dos clics en < 350 ms   -> AZUL largo (750 ms, por encima del umbral
+//                              de leerAzul(), que asi la clasifica larga)
 // Las pantallas consultan rojoActivo()/azulActivo(), que miran el pin fisico
 // y el mando a la vez, asi que la logica de corto/largo no cambia.
 //
+// Direccion: si no hay ninguna guardada (o se manda "SETMANDO auto"), se
+// busca por nombre y la que se encuentra se guarda en la NVS junto con su
+// tipo (publica/aleatoria); a partir de ahi se conecta directamente.
+// OJO: el mando solo atiende a un equipo a la vez. Hay que olvidarlo en el
+// movil (o apagar alli el Bluetooth) para que el tacometro pueda usarlo.
+//
 // Cada report ID va en su propia caracteristica 0x2A4D: hay que recorrerlas
 // POR HANDLE, porque el mapa por UUID de la libreria colapsa las repetidas.
-const char* NOMBRE_MANDO = "MUZHTEN";
-#define MAC_MANDO_DEFECTO "58:2b:37:58:86:78"
-char macMando[18] = MAC_MANDO_DEFECTO;    // editable por USB (SETMANDO), en la NVS
-#define MANDO_TAP_X          501    // punto del toque del boton 1
-#define MANDO_TAP_Y          300
-#define MANDO_TAP_TOL        6      // tolerancia, en unidades del digitalizador
-#define MANDO_TAP_MAX_MOV    40     // mas desplazamiento que esto es cruceta: se ignora
-#define MANDO_DOBLE_MS       350    // ventana para el doble clic del boton 2
+const char* NOMBRE_MANDO = "AB Shutter3";
+#define MAC_MANDO_DEFECTO    ""     // vacia: se busca por nombre
+#define TIPO_DIR_DESCONOCIDO 0xFF
+char    macMando[18] = MAC_MANDO_DEFECTO;   // editable por USB (SETMANDO), en la NVS
+uint8_t tipoDirMando = TIPO_DIR_DESCONOCIDO; // 0 publica, 1 aleatoria
+#define MANDO_USO_SUBIR      0xE9   // Consumer: Volume Increment (boton grande)
+#define MANDO_USO_BAJAR      0xEA   // Consumer: Volume Decrement (boton pequeño)
+#define MANDO_MANTENER_MS    300    // pulsado mas que esto: es una pulsacion real mantenida
+#define MANDO_DOBLE_MS       350    // ventana para el doble clic del azul
 #define MANDO_PULSO_CORTO_MS 150    // duracion virtual de una pulsacion corta
 #define MANDO_PULSO_LARGO_MS 750    // > PULSACION_LARGA_MS: leerAzul() la ve larga
 #define MANDO_REINTENTO_MS   8000   // entre intentos de reconexion
 #define MANDO_TIMEOUT_MS     4000   // espera maxima por intento (en su propia tarea)
+#define MANDO_SCAN_S         3
+#define MANDO_CIFRADO_MS     5000   // espera maxima a que termine el emparejamiento      // rastreo por nombre cuando no hay direccion
+
+// Donde van los botones dentro de los informes, segun el Report Map
+#define MANDO_MAX_CAMPOS   6
+#define MANDO_MAX_INFORMES 8
+#define BOTON_SUBIR 1
+#define BOTON_BAJAR 2
+struct CampoMando {
+  uint8_t  id;      // report ID (0 si el descriptor no usa IDs)
+  uint16_t bit;     // desplazamiento del primer bit en el informe (sin el ID)
+  uint8_t  tam;     // bits por elemento
+  uint8_t  cuenta;  // elementos (solo en arrays)
+  int32_t  base;    // uso = base + valor (solo en arrays)
+  uint8_t  boton;   // BOTON_SUBIR / BOTON_BAJAR, o 0 si es un array de usos
+};
 
 class MandoBLE {
 public:
   bool conectado() { return _cli != nullptr && _cli->isConnected(); }
-  bool rojo() { return (long)(_rojoHasta - millis()) > 0; }
+  bool rojo() { return _rojoPulsado || (long)(_rojoHasta - millis()) > 0; }
   bool azul();
   bool conectar(uint32_t timeoutMs);
   void desconectar() { if (_cli && _cli->isConnected()) _cli->disconnect(); }
   static void alRecibir(BLERemoteCharacteristic* chr, uint8_t* d, size_t len, bool);
 private:
+  bool localizar(BLEAddress& dir, uint8_t& tipo);
+  static void analizarMapa(const uint8_t* p, size_t len);
+  static void anadirCampo(const CampoMando& c);
+  static void cambiarSubir(bool pulsado);
+  static void cambiarBajar(bool pulsado);
+  static void reiniciarEstado();
+
   BLEClient* _cli = nullptr;
-  static uint16_t _hConsumidor, _hTactil;
-  static volatile unsigned long _rojoHasta, _azulHasta;
-  static volatile uint8_t _clicsAzul;         // clics del boton 2 pendientes de resolver
+  static CampoMando _campos[MANDO_MAX_CAMPOS];
+  static uint8_t  _nCampos;
+  static uint16_t _handles[MANDO_MAX_INFORMES];  // caracteristica -> report ID
+  static uint8_t  _ids[MANDO_MAX_INFORMES];
+  static uint8_t  _nInformes;
+  static volatile bool _rojoPulsado, _azulPulsado, _azulMantenido;
+  static volatile unsigned long _rojoHasta, _azulHasta, _tAzulPulsado;
+  static volatile uint8_t _clicsAzul;            // clics del azul pendientes de resolver
   static volatile unsigned long _ultimoClicAzul;
-  static bool _dedo;                          // gesto tactil en curso
-  static int  _x0, _y0, _x, _y;               // inicio y ultima posicion del gesto
 };
 
-uint16_t MandoBLE::_hConsumidor = 0;
-uint16_t MandoBLE::_hTactil = 0;
+CampoMando MandoBLE::_campos[MANDO_MAX_CAMPOS];
+uint8_t  MandoBLE::_nCampos = 0;
+uint16_t MandoBLE::_handles[MANDO_MAX_INFORMES];
+uint8_t  MandoBLE::_ids[MANDO_MAX_INFORMES];
+uint8_t  MandoBLE::_nInformes = 0;
+volatile bool MandoBLE::_rojoPulsado = false;
+volatile bool MandoBLE::_azulPulsado = false;
+volatile bool MandoBLE::_azulMantenido = false;
 volatile unsigned long MandoBLE::_rojoHasta = 0;
 volatile unsigned long MandoBLE::_azulHasta = 0;
+volatile unsigned long MandoBLE::_tAzulPulsado = 0;
 volatile uint8_t MandoBLE::_clicsAzul = 0;
 volatile unsigned long MandoBLE::_ultimoClicAzul = 0;
-bool MandoBLE::_dedo = false;
-int  MandoBLE::_x0 = 0, MandoBLE::_y0 = 0, MandoBLE::_x = 0, MandoBLE::_y = 0;
 
 MandoBLE mando;
 
@@ -828,83 +880,281 @@ MandoBLE mando;
 bool rojoActivo() { return digitalRead(pinEmpezar)  == LOW || mando.rojo(); }
 bool azulActivo() { return digitalRead(pinImprimir) == LOW || mando.azul(); }
 
-// Se llama desde el loop: resuelve los clics pendientes del boton 2. Dos clics
-// dentro de la ventana son una pulsacion larga; uno solo, al cerrarse la
-// ventana sin segundo clic, una corta. La comparacion con signo sobrevive al
-// desborde de millis().
+void MandoBLE::reiniciarEstado() {
+  _rojoPulsado = _azulPulsado = _azulMantenido = false;
+  _rojoHasta = _azulHasta = 0;
+  _clicsAzul = 0;
+}
+
+// Boton grande. Se ve en cuanto llega el "pulsado"; el pulso virtual minimo
+// garantiza que el loop lo vea aunque el "soltado" llegue enseguida.
+void MandoBLE::cambiarSubir(bool p) {
+  if (p && !_rojoPulsado) _rojoHasta = millis() + MANDO_PULSO_CORTO_MS;
+  _rojoPulsado = p;
+}
+
+// Boton pequeño. Una pulsacion breve cuenta como clic (para el doble clic);
+// una mantenida la resuelve azul() mientras dure.
+void MandoBLE::cambiarBajar(bool p) {
+  unsigned long t = millis();
+  if (p && !_azulPulsado) {
+    _tAzulPulsado = t;
+    _azulMantenido = false;
+  } else if (!p && _azulPulsado && !_azulMantenido) {
+    _ultimoClicAzul = t;
+    if (_clicsAzul < 2) _clicsAzul++;
+  }
+  _azulPulsado = p;
+}
+
+// Se llama desde el loop. Si el boton lleva pulsado mas de MANDO_MANTENER_MS,
+// el mando informa de la duracion real y el azul dura lo que el dedo. Si no,
+// se resuelven los clics: dos dentro de la ventana son una pulsacion larga;
+// uno solo, al cerrarse la ventana sin segundo clic, una corta. La comparacion
+// con signo sobrevive al desborde de millis().
 bool MandoBLE::azul() {
+  unsigned long t = millis();
+  if (_azulPulsado && !_azulMantenido && t - _tAzulPulsado >= MANDO_MANTENER_MS) {
+    _azulMantenido = true;
+    _clicsAzul = 0;
+  }
+  if (_azulMantenido) return _azulPulsado;
+
   if (_clicsAzul >= 2) {
     _clicsAzul = 0;
-    _azulHasta = millis() + MANDO_PULSO_LARGO_MS;
-  } else if (_clicsAzul == 1 && millis() - _ultimoClicAzul > MANDO_DOBLE_MS) {
+    _azulHasta = t + MANDO_PULSO_LARGO_MS;
+  } else if (_clicsAzul == 1 && t - _ultimoClicAzul > MANDO_DOBLE_MS) {
     _clicsAzul = 0;
-    _azulHasta = millis() + MANDO_PULSO_CORTO_MS;
+    _azulHasta = t + MANDO_PULSO_CORTO_MS;
   }
-  return (long)(_azulHasta - millis()) > 0;
+  return (long)(_azulHasta - t) > 0;
+}
+
+void MandoBLE::anadirCampo(const CampoMando& c) {
+  if (_nCampos < MANDO_MAX_CAMPOS) _campos[_nCampos++] = c;
+}
+
+// Interprete minimo de descriptores HID: solo sigue lo necesario para saber
+// en que informe y en que bits caen los usos de volumen de la pagina
+// Consumer (0x0C). Push/Pop y usos extendidos de 32 bits no se contemplan.
+void MandoBLE::analizarMapa(const uint8_t* p, size_t len) {
+  _nCampos = 0;
+  uint16_t pagina = 0;
+  uint8_t  id = 0, tam = 0, cuenta = 0;
+  int32_t  logMin = 0;
+  uint16_t usos[16]; uint8_t nUsos = 0;
+  uint16_t usoMin = 0; bool hayRango = false;
+  uint8_t  tabId[MANDO_MAX_INFORMES]; uint16_t tabBit[MANDO_MAX_INFORMES]; uint8_t nTab = 0;
+
+  size_t i = 0;
+  while (i < len) {
+    uint8_t pre = p[i++];
+    if (pre == 0xFE) { if (i < len) i += 2 + p[i]; continue; }   // item largo
+    uint8_t n = pre & 0x03; if (n == 3) n = 4;
+    if (i + n > len) break;
+    uint32_t v = 0;
+    for (uint8_t k = 0; k < n; k++) v |= (uint32_t)p[i + k] << (8 * k);
+    int32_t sv = (int32_t)v;                                       // con signo
+    if (n == 1) sv = (int8_t)v; else if (n == 2) sv = (int16_t)v;
+    i += n;
+    uint8_t tipo = (pre >> 2) & 0x03, tag = pre >> 4;
+
+    if (tipo == 1) {                     // global
+      if      (tag == 0) pagina = v;
+      else if (tag == 1) logMin = sv;
+      else if (tag == 7) tam    = v;
+      else if (tag == 8) id     = v;
+      else if (tag == 9) cuenta = v;
+    } else if (tipo == 2) {              // local
+      if      (tag == 0) { if (nUsos < 16) usos[nUsos++] = v & 0xFFFF; }
+      else if (tag == 1) { usoMin = v & 0xFFFF; hayRango = true; }
+    } else if (tipo == 0) {              // main
+      if (tag == 8) {                    // Input
+        // Desplazamiento acumulado dentro del informe de este ID
+        int t = -1;
+        for (int k = 0; k < nTab; k++) if (tabId[k] == id) t = k;
+        if (t < 0 && nTab < MANDO_MAX_INFORMES) { t = nTab++; tabId[t] = id; tabBit[t] = 0; }
+        uint16_t off = (t >= 0) ? tabBit[t] : 0;
+        bool constante = v & 0x01, variable = v & 0x02;
+        if (pagina == 0x0C && !constante && tam > 0) {
+          if (variable) {                // un bit/campo por uso
+            for (uint8_t f = 0; f < cuenta; f++) {
+              uint16_t u = nUsos ? usos[f < nUsos ? f : nUsos - 1]
+                                 : (hayRango ? usoMin + f : 0);
+              uint8_t b = (u == MANDO_USO_SUBIR) ? BOTON_SUBIR :
+                          (u == MANDO_USO_BAJAR) ? BOTON_BAJAR : 0;
+              if (b) anadirCampo({id, (uint16_t)(off + f * tam), tam, 1, 0, b});
+            }
+          } else {                       // array: cada elemento lleva un uso
+            anadirCampo({id, off, tam, cuenta,
+                         (int32_t)(hayRango ? usoMin : 0) - logMin, 0});
+          }
+        }
+        if (t >= 0) tabBit[t] = off + tam * cuenta;
+      }
+      nUsos = 0; hayRango = false; usoMin = 0;   // los locales caducan en cada main
+    }
+  }
+}
+
+static uint32_t leerBitsHID(const uint8_t* d, size_t len, uint16_t bit, uint8_t tam) {
+  uint32_t v = 0;
+  for (uint8_t k = 0; k < tam && k < 32; k++) {
+    uint16_t b = bit + k;
+    if (b / 8 >= len) break;
+    if ((d[b / 8] >> (b % 8)) & 1) v |= 1UL << k;
+  }
+  return v;
 }
 
 void MandoBLE::alRecibir(BLERemoteCharacteristic* chr, uint8_t* d, size_t len, bool) {
   uint16_t h = chr->getHandle();
+  int id = -1;
+  for (int k = 0; k < _nInformes; k++) if (_handles[k] == h) id = _ids[k];
 
-  if (h == _hConsumidor && len >= 2) {              // boton 2: solo cuenta el pulsado
-    if (d[0] != 0 || d[1] != 0) {
-      _ultimoClicAzul = millis();
-      if (_clicsAzul < 2) _clicsAzul++;
+#if DIAGNOSTICO_BLE >= 1
+  Serial.printf("[MANDO] informe id %d:", id);
+  for (size_t k = 0; k < len; k++) Serial.printf(" %02X", d[k]);
+  Serial.println();
+#endif
+
+  bool subir = false, bajar = false, tocaSubir = false, tocaBajar = false;
+  for (int k = 0; k < _nCampos; k++) {
+    const CampoMando& c = _campos[k];
+    if (c.id != id) continue;
+    if (c.boton) {
+      bool on = leerBitsHID(d, len, c.bit, c.tam) != 0;
+      if (c.boton == BOTON_SUBIR) { tocaSubir = true; subir |= on; }
+      else                        { tocaBajar = true; bajar |= on; }
+    } else {
+      tocaSubir = tocaBajar = true;
+      for (uint8_t e = 0; e < c.cuenta; e++) {
+        uint32_t val = leerBitsHID(d, len, c.bit + e * c.tam, c.tam);
+        if (val == 0) continue;                    // 0 = ningun uso
+        int32_t u = c.base + (int32_t)val;
+        if (u == MANDO_USO_SUBIR) subir = true;
+        if (u == MANDO_USO_BAJAR) bajar = true;
+      }
     }
-    return;
   }
 
-  if (h == _hTactil && len >= 4) {                  // boton 1 (la cruceta se ignora)
-    bool dedo = d[0] & 0x01;
-    _x = d[1] | ((d[2] & 0x0F) << 8);
-    _y = (d[2] >> 4) | (d[3] << 4);
-    if (dedo && !_dedo) { _x0 = _x; _y0 = _y; }     // empieza un gesto
-    if (!dedo && _dedo) {                           // termina: ¿es el toque del boton 1?
-      bool quieto  = abs(_x - _x0) < MANDO_TAP_MAX_MOV && abs(_y - _y0) < MANDO_TAP_MAX_MOV;
-      bool enPunto = abs(_x0 - MANDO_TAP_X) <= MANDO_TAP_TOL &&
-                     abs(_y0 - MANDO_TAP_Y) <= MANDO_TAP_TOL;
-      // Solo cuenta un toque quieto en el punto del boton 1: tras cada pulsacion
-      // del boton 2 el mando suelta un toque basura en (0,0), y la cruceta se mueve.
-      if (quieto && enPunto) _rojoHasta = millis() + MANDO_PULSO_CORTO_MS;
-    }
-    _dedo = dedo;
+  // Sin mapa interpretable: heuristica sobre informes cortos (los de teclado,
+  // de 8 bytes, se ignoran)
+  if (_nCampos == 0 && len >= 1 && len <= 4) {
+    tocaSubir = tocaBajar = true;
+    uint16_t v16 = d[0] | (len >= 2 ? d[1] << 8 : 0);
+    if      (v16 == MANDO_USO_SUBIR) subir = true;
+    else if (v16 == MANDO_USO_BAJAR) bajar = true;
+    else { subir = d[0] & 0x01; bajar = d[0] & 0x02; }
   }
+
+  if (tocaSubir) cambiarSubir(subir);
+  if (tocaBajar) cambiarBajar(bajar);
+}
+
+// Averigua direccion y tipo: con direccion y tipo guardados no hace falta
+// rastrear; si falta algo, se rastrea buscando la direccion o el nombre.
+bool MandoBLE::localizar(BLEAddress& dir, uint8_t& tipo) {
+  if (macMando[0] && tipoDirMando != TIPO_DIR_DESCONOCIDO) {
+    dir = BLEAddress(String(macMando));
+    tipo = tipoDirMando;
+    return true;
+  }
+  BLEScan* scan = BLEDevice::getScan();
+  scan->setActiveScan(true);
+  BLEScanResults* res = scan->start(MANDO_SCAN_S, false);
+  bool hallado = false;
+  Serial.printf("[MANDO] rastreo: %d dispositivos, buscando %s\n",
+                res ? res->getCount() : -1, macMando[0] ? macMando : NOMBRE_MANDO);
+  for (int i = 0; res != nullptr && i < res->getCount(); i++) {
+    BLEAdvertisedDevice d = res->getDevice(i);
+    Serial.printf("[MANDO]   %s  tipo %u  rssi %d  \"%s\"\n", d.getAddress().toString().c_str(),
+                  d.getAddressType(), d.getRSSI(), d.getName().c_str());
+    bool porMac    = macMando[0] && d.getAddress().toString().equalsIgnoreCase(macMando);
+    bool porNombre = !macMando[0] && d.getName().indexOf(NOMBRE_MANDO) >= 0;
+    if (porMac || porNombre) {
+      dir = d.getAddress(); tipo = d.getAddressType(); hallado = true;
+      break;
+    }
+  }
+  scan->stop();
+  scan->clearResults();
+  if (!hallado) return false;
+
+  // Se guarda para conectar directamente la proxima vez
+  String mac = dir.toString(); mac.toLowerCase();
+  mac.toCharArray(macMando, sizeof(macMando));
+  tipoDirMando = tipo;
+  prefs.putString("shutter", macMando);
+  prefs.putUChar("shutterT", tipoDirMando);
+  Serial.printf("[MANDO] %s encontrado en %s (dir. %s)\n", NOMBRE_MANDO, macMando,
+                tipo ? "aleatoria" : "publica");
+  return true;
 }
 
 bool MandoBLE::conectar(uint32_t timeoutMs) {
   if (conectado()) return true;
-  _dedo = false;
-  _clicsAzul = 0;
-  _rojoHasta = _azulHasta = 0;
-  _hConsumidor = _hTactil = 0;
+  reiniciarEstado();
+  _nInformes = 0;
+  _nCampos = 0;
+
+  BLEAddress dir;
+  uint8_t tipo = 0;
+  if (!localizar(dir, tipo)) return false;
   if (_cli == nullptr) _cli = BLEDevice::createClient();
 
-  // Conexion directa a su direccion, sin rastrear: si el mando esta dormido,
-  // connect() agota el tiempo y se vuelve a intentar mas tarde.
-  if (!_cli->connect(BLEAddress(String(macMando)), 0, timeoutMs)) return false;
-  if (!_cli->secureConnection()) { _cli->disconnect(); return false; }
+  // Emparejamiento clasico (legacy) Just Works con bonding: el AB Shutter3
+  // es BLE 4.0. La libreria lo inicia sola al conectar.
+  BLESecurity::setCapability(ESP_IO_CAP_NONE);
+  BLESecurity::setAuthenticationMode(true, false, false);
+
+  // Si el mando esta dormido, connect() agota el tiempo y se vuelve a
+  // intentar mas tarde (se despierta al pulsar cualquiera de sus botones).
+  Serial.printf("[MANDO] conectando a %s (tipo %u)...\n", dir.toString().c_str(), tipo);
+  if (!_cli->connect(dir, tipo, timeoutMs)) { Serial.println("[MANDO] fallo en connect()"); return false; }
+  // No se usa secureConnection(): en NimBLE espera SIN limite de tiempo y,
+  // si el mando no completa el emparejamiento, la tarea se queda colgada para
+  // siempre. Se espera el cifrado un tiempo acotado y se sigue igualmente: si
+  // el mando lo exige, la suscripcion a los informes lo vuelve a pedir.
+  Serial.println("[MANDO] enlace establecido, emparejando...");
+  bool cifrado = false;
+  for (unsigned long t0 = millis(); _cli->isConnected() && millis() - t0 < MANDO_CIFRADO_MS; ) {
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(_cli->getConnId(), &desc) == 0 && desc.sec_state.encrypted) {
+      cifrado = true; break;
+    }
+    delay(50);
+  }
+  if (!_cli->isConnected()) { Serial.println("[MANDO] el mando corto la conexion"); return false; }
+  Serial.printf("[MANDO] %s\n", cifrado ? "emparejado (cifrado)" : "sin cifrar, se sigue igualmente");
 
   BLERemoteService* svc = _cli->getService(BLEUUID(String(UUID_HID_SVC)));
-  if (svc == nullptr) { _cli->disconnect(); return false; }
+  if (svc == nullptr) { Serial.println("[MANDO] sin servicio HID"); _cli->disconnect(); return false; }
+
+  BLERemoteCharacteristic* mapa = svc->getCharacteristic(BLEUUID((uint16_t)0x2A4B));
+  if (mapa) {
+    String v = mapa->readValue();
+    analizarMapa((const uint8_t*)v.c_str(), v.length());
+  }
+
   std::map<uint16_t, BLERemoteCharacteristic*>* cars = svc->getCharacteristicsByHandle();
   if (cars == nullptr) { _cli->disconnect(); return false; }
-
-  int n = 0;
   for (auto& c : *cars) {
     BLERemoteCharacteristic* chr = c.second;
     if (!chr->getUUID().equals(BLEUUID(String(UUID_HID_REPORT))) || !chr->canNotify()) continue;
+    if (_nInformes >= MANDO_MAX_INFORMES) break;
     // El descriptor Report Reference (0x2908) dice el ID de cada informe
     uint8_t id = 0;
     BLERemoteDescriptor* ref = chr->getDescriptor(BLEUUID((uint16_t)0x2908));
-    if (ref) { String v = ref->readValue(); if (v.length() >= 1) id = (uint8_t)v[0]; }
-    if (id == 2) _hConsumidor = chr->getHandle();
-    if (id == 4) _hTactil     = chr->getHandle();
+    if (ref) { String r = ref->readValue(); if (r.length() >= 1) id = (uint8_t)r[0]; }
+    _handles[_nInformes] = chr->getHandle();
+    _ids[_nInformes] = id;
+    _nInformes++;
     chr->registerForNotify(MandoBLE::alRecibir);
-    n++;
   }
-  if (n == 0 || _hConsumidor == 0 || _hTactil == 0) { _cli->disconnect(); return false; }
-  Serial.printf("[MANDO] conectado: %d informes, boton1 h%u, boton2 h%u", n, _hTactil, _hConsumidor);
-  Serial.println();
+  if (_nInformes == 0) { Serial.println("[MANDO] sin informes notificables"); _cli->disconnect(); return false; }
+  Serial.printf("[MANDO] conectado: %d informes, %d campos de volumen%s\n",
+                _nInformes, _nCampos, _nCampos ? "" : " (se usa la heuristica)");
   return true;
 }
 
@@ -984,6 +1234,102 @@ void actualizarGPS() {
   if (gps.location.age() > 5000) gpsFix = false;
 }
 
+
+// =====================================================================
+//  RTC DS3231 (I2C 0x68, comparte bus con el OLED)
+// =====================================================================
+// Driver minimo: siete registros BCD para la hora y el bit OSF del registro
+// de estado, que avisa de que el oscilador se paro (pila agotada o primera
+// puesta en marcha) y la hora guardada no es de fiar. Guarda UTC.
+#define RTC_DIR 0x68
+
+static uint8_t bcd2dec(uint8_t b) { return (b >> 4) * 10 + (b & 0x0F); }
+static uint8_t dec2bcd(uint8_t d) { return ((d / 10) << 4) | (d % 10); }
+
+static bool rtcLeerReg(uint8_t reg, uint8_t* dest, uint8_t n) {
+  Wire.beginTransmission(RTC_DIR);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom((uint8_t)RTC_DIR, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) dest[i] = Wire.read();
+  return true;
+}
+
+bool rtcDetectar() {
+  Wire.beginTransmission(RTC_DIR);
+  return Wire.endTransmission() == 0;
+}
+
+// false si no responde, si el oscilador se paro o si la fecha no es plausible
+bool rtcLeer(int& anio, int& mes, int& dia, int& hora, int& min, int& seg) {
+  uint8_t r[7], estado;
+  if (!rtcLeerReg(0x00, r, 7) || !rtcLeerReg(0x0F, &estado, 1)) return false;
+  if (estado & 0x80) return false;                    // OSF: hora no fiable
+  seg  = bcd2dec(r[0] & 0x7F);
+  min  = bcd2dec(r[1] & 0x7F);
+  hora = (r[2] & 0x40) ? (bcd2dec(r[2] & 0x1F) % 12 + ((r[2] & 0x20) ? 12 : 0))
+                       : bcd2dec(r[2] & 0x3F);
+  dia  = bcd2dec(r[4] & 0x3F);
+  mes  = bcd2dec(r[5] & 0x1F);
+  anio = 2000 + bcd2dec(r[6]) + ((r[5] & 0x80) ? 100 : 0);
+  return anio >= 2024 && mes >= 1 && mes <= 12 && dia >= 1 && dia <= 31 &&
+         hora < 24 && min < 60 && seg < 60;
+}
+
+bool rtcEscribir(int anio, int mes, int dia, int hora, int min, int seg) {
+  Wire.beginTransmission(RTC_DIR);
+  Wire.write((uint8_t)0x00);
+  Wire.write(dec2bcd(seg));
+  Wire.write(dec2bcd(min));
+  Wire.write(dec2bcd(hora));                          // modo 24 h
+  Wire.write((uint8_t)1);                             // dia de la semana: no se usa
+  Wire.write(dec2bcd(dia));
+  Wire.write(dec2bcd(mes));                           // sin bit de siglo: 2000-2099
+  Wire.write(dec2bcd(anio - 2000));
+  if (Wire.endTransmission() != 0) return false;
+  uint8_t estado;                                     // limpiar OSF
+  if (!rtcLeerReg(0x0F, &estado, 1)) return false;
+  Wire.beginTransmission(RTC_DIR);
+  Wire.write((uint8_t)0x0F);
+  Wire.write((uint8_t)(estado & 0x7F));
+  return Wire.endTransmission() == 0;
+}
+
+// Elige la fuente de hora y mantiene el RTC al dia. Llamar en cada loop.
+void actualizarHora() {
+  static unsigned long ultimaLectura = 0, ultimaSinc = 0;
+  static bool sincronizado = false;
+  if (millis() - ultimaLectura < 250) return;
+  ultimaLectura = millis();
+
+  // Hora GPS fresca y plausible (antes del primer satelite el modulo no da
+  // hora, y las fechas de relleno tipo 1980/2080 se descartan por el anio)
+  bool gpsHoraOk = gps.time.isValid() && gps.date.isValid() &&
+                   gps.time.age() < 2000 && gpsAnio >= 2024;
+  if (gpsHoraOk) {
+    utcAnio = gpsAnio; utcMes = gpsMes; utcDia = gpsDia;
+    utcHora = gpsHora; utcMin = gpsMin; utcSeg = gpsSeg;
+    horaValida = true;
+    fuenteHora = HORA_GPS;
+    // El RTC se pone en hora con el primer GPS valido y luego una vez por hora
+    if (rtcPresente && (!sincronizado || millis() - ultimaSinc > 3600000UL)) {
+      if (rtcEscribir(utcAnio, utcMes, utcDia, utcHora, utcMin, utcSeg)) {
+        sincronizado = true;
+        ultimaSinc = millis();
+        Serial.println("[RTC] puesto en hora con el GPS");
+      }
+    }
+    return;
+  }
+  if (rtcPresente && rtcLeer(utcAnio, utcMes, utcDia, utcHora, utcMin, utcSeg)) {
+    horaValida = true;
+    fuenteHora = HORA_RTC;
+    return;
+  }
+  horaValida = false;
+  fuenteHora = HORA_NINGUNA;
+}
+
 // --- CONVERSION DE FECHA <-> DIAS DESDE EPOCA (algoritmo de H. Hinnant) ---
 // Permite sumar el desfase horario gestionando automaticamente los cambios
 // de dia, mes y anio.
@@ -1030,11 +1376,11 @@ bool esHorarioVerano(int y, int mes, int dia, int horaUTC) {
   }
 }
 
-// Convierte la fecha/hora UTC del GPS a la hora oficial de España.
+// Convierte la hora UTC del sistema (GPS o RTC) a la hora oficial de España.
 void calcularHoraLocal() {
-  long dias = diasCivil(gpsAnio, gpsMes, gpsDia);
-  long unix = dias * 86400L + gpsHora * 3600L + gpsMin * 60L + gpsSeg;
-  int offset = esHorarioVerano(gpsAnio, gpsMes, gpsDia, gpsHora) ? 2 : 1;
+  long dias = diasCivil(utcAnio, utcMes, utcDia);
+  long unix = dias * 86400L + utcHora * 3600L + utcMin * 60L + utcSeg;
+  int offset = esHorarioVerano(utcAnio, utcMes, utcDia, utcHora) ? 2 : 1;
   unix += offset * 3600L;
 
   long z = unix / 86400L;
@@ -1060,47 +1406,51 @@ void mostrarEspera() {
 
   u8g2.clearBuffer();
   char buf[40], lat[12], lon[12];
+  int puntos = 1 + (millis() / 400) % 3;              // animacion "..."
+
+  // --- CABECERA ---
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr((128 - u8g2.getStrWidth("TACOMETRO VMP")) / 2, 9, "TACOMETRO VMP");
+  u8g2.drawFrame(0, 11, 128, 1);
+
+  // --- FECHA y HORA (del GPS o del RTC) ---
+  // "FECHA: Miercoles 23/02/26" son 25 caracteres: el maximo que entra en 5x7.
+  u8g2.setFont(u8g2_font_5x7_tf);
+  if (horaValida) {
+    calcularHoraLocal();
+    snprintf(buf, sizeof(buf), "FECHA: %s %02d/%02d/%02d",
+             nombreDiaSemana(localDiaSemana), localDia, localMes, localAnio % 100);
+    u8g2.drawStr(0, 21, buf);
+    snprintf(buf, sizeof(buf), "HORA:  %02d:%02d:%02d", localHora, localMin, localSeg);
+    u8g2.drawStr(0, 30, buf);
+  } else {
+    u8g2.drawStr(0, 21, "FECHA: --/--/--");
+    u8g2.drawStr(0, 30, "HORA:  --:--:--");
+  }
 
   // --- GPS ---
-  u8g2.setFont(u8g2_font_5x7_tf);
   if (gpsFix) {
     dtostrf(gpsLat, 0, 5, lat);
     dtostrf(gpsLon, 0, 5, lon);
     snprintf(buf, sizeof(buf), "GPS: %s , %s", lat, lon);
   } else {
-    // El numero de satelites no aporta nada en pantalla: se sustituye por
-    // unos puntos que avanzan, para que se vea que el aparato sigue vivo.
-    int puntos = 1 + (millis() / 400) % 3;
     snprintf(buf, sizeof(buf), "GPS: buscando%.*s", puntos, "...");
   }
-  u8g2.drawStr(0, 8, buf);
-
-  // --- FECHA y HORA ---
-  // "FECHA: Miercoles 23/02/26" son 25 caracteres: el maximo que entra en 5x7.
-  if (gpsFix) {
-    calcularHoraLocal();
-    snprintf(buf, sizeof(buf), "FECHA: %s %02d/%02d/%02d",
-             nombreDiaSemana(localDiaSemana), localDia, localMes, localAnio % 100);
-    u8g2.drawStr(0, 17, buf);
-    snprintf(buf, sizeof(buf), "HORA:  %02d:%02d:%02d", localHora, localMin, localSeg);
-    u8g2.drawStr(0, 26, buf);
-  } else {
-    u8g2.drawStr(0, 17, "FECHA: --/--/--");
-    u8g2.drawStr(0, 26, "HORA:  --:--:--");
-  }
+  u8g2.drawStr(0, 39, buf);
 
   // --- MANDO AUXILIAR ---
   if (mando.conectado()) {
-    u8g2.drawStr(0, 35, "MANDO AUX: conectado");
+    u8g2.drawStr(0, 48, "MANDO AUX: conectado");
   } else {
-    int puntos = 1 + (millis() / 400) % 3;
     snprintf(buf, sizeof(buf), "MANDO AUX: conectando%.*s", puntos, "...");
-    u8g2.drawStr(0, 35, buf);
+    u8g2.drawStr(0, 48, buf);
   }
 
-  u8g2.drawFrame(0, 44, 128, 1);
-  const char* pie = "VERDE=PRUEBA  AZUL=HIST";
-  u8g2.drawStr((128 - u8g2.getStrWidth(pie)) / 2, 56, pie);
+  // --- BOTONERA: abajo del todo, cada boton pegado a su borde ---
+  u8g2.drawFrame(0, 54, 128, 1);
+  u8g2.setFont(u8g2_font_4x6_tf);
+  u8g2.drawStr(0, 63, "VERDE=PRUEBA");
+  u8g2.drawStr(128 - u8g2.getStrWidth("AZUL=HIST"), 63, "AZUL=HIST");
 
   u8g2.sendBuffer();
 }
@@ -1574,7 +1924,9 @@ void mostrarPerifericos() {
 //   SETAG <texto>     cambia el agente
 //   SETNOTA <texto>   cambia la nota
 //   SETIMP <tipo>     cambia la impresora: "cable" o "bluetooth"
-//   SETMANDO <mac>    cambia la direccion BLE del mando auxiliar
+//   SETMANDO <mac>    cambia la direccion BLE del mando auxiliar ("auto" o
+//                     vacio: buscarlo por nombre, "AB Shutter3")
+//   I2C               rastrea el bus I2C y lista las direcciones que responden
 #define MAX_CMD 96
 
 static const char B64[] =
@@ -1684,6 +2036,9 @@ void cmdInfo() {
   Serial.printf(",\"fsUsado\":%u", fsListo ? (unsigned)LittleFS.usedBytes() : 0);
   Serial.printf(",\"pruebas\":%d", contarPruebas());
   Serial.printf(",\"estado\":%d", (int)estadoActual);
+  Serial.printf(",\"rtc\":%s", rtcPresente ? "true" : "false");
+  Serial.print(",\"reloj\":");
+  jsonCadena(fuenteHora == HORA_GPS ? "gps" : fuenteHora == HORA_RTC ? "rtc" : "ninguno");
   Serial.println("}");
 }
 
@@ -1775,14 +2130,31 @@ void ejecutarComando(char* linea) {
     prefs.putString("nota", notaPrueba);
     cmdCfg();
   }
+  else if (!strcmp(linea, "I2C")) {
+    // Diagnostico de cableado: el OLED debe salir en 0x3C y el DS3231 en 0x68
+    Serial.print("{\"ok\":true,\"cmd\":\"I2C\",\"dirs\":[");
+    bool primero = true;
+    for (uint8_t a = 1; a < 127; a++) {
+      Wire.beginTransmission(a);
+      if (Wire.endTransmission() == 0) {
+        Serial.printf("%s\"0x%02X\"", primero ? "" : ",", a);
+        primero = false;
+      }
+    }
+    Serial.println("]}");
+  }
   else if (!strcmp(linea, "SETMANDO")) {
-    // Formato xx:xx:xx:xx:xx:xx; se guarda en minusculas
-    if (!macValida(arg)) { respError("SETMANDO", "formato: xx:xx:xx:xx:xx:xx"); return; }
+    // Formato xx:xx:xx:xx:xx:xx; se guarda en minusculas. "auto" o vacio
+    // borra la direccion y el mando se vuelve a buscar por nombre.
     for (char* q = arg; *q; q++) *q = tolower((unsigned char)*q);
+    if (!strcmp(arg, "auto")) *arg = '\0';
+    if (*arg && !macValida(arg)) { respError("SETMANDO", "formato: xx:xx:xx:xx:xx:xx o auto"); return; }
     bool cambia = strcmp(arg, macMando) != 0;
     strncpy(macMando, arg, sizeof(macMando) - 1);
     macMando[sizeof(macMando) - 1] = 0;
-    prefs.putString("mando", macMando);
+    tipoDirMando = TIPO_DIR_DESCONOCIDO;  // se averigua rastreando
+    prefs.putString("shutter", macMando);
+    prefs.putUChar("shutterT", tipoDirMando);
     if (cambia) mando.desconectar();     // la tarea reconectara con la nueva
     cmdCfg();
   }
@@ -1866,6 +2238,10 @@ void setup() {
   u8g2.setI2CAddress(0x78);
   u8g2.begin();
 
+  rtcPresente = rtcDetectar();
+  Serial.printf("[RTC] DS3231 %s", rtcPresente ? "detectado" : "NO detectado");
+  Serial.println();
+
   pinMode(pinSensor,   INPUT_PULLUP);
   pinMode(pinEmpezar,  INPUT_PULLUP);
   pinMode(pinImprimir, INPUT_PULLUP);
@@ -1907,7 +2283,10 @@ void setup() {
   // y nunca bloquea: el arranque sigue y la pantalla de espera informa.
   BLESecurity::setCapability(ESP_IO_CAP_NONE);
   BLESecurity::setAuthenticationMode(true, false, true);
-  prefs.getString("mando", MAC_MANDO_DEFECTO).toCharArray(macMando, sizeof(macMando));
+  // Claves nuevas ("shutter"): la MAC del mando anterior (MUZHTEN) que quedo
+  // en "mando" ya no sirve y se ignora.
+  prefs.getString("shutter", MAC_MANDO_DEFECTO).toCharArray(macMando, sizeof(macMando));
+  tipoDirMando = prefs.getUChar("shutterT", TIPO_DIR_DESCONOCIDO);
   xTaskCreate(tareaMando, "mando", 8192, nullptr, 1, nullptr);
 
 #if DIAGNOSTICO_BLE >= 1
@@ -1950,6 +2329,7 @@ void pruebaImpresion() {
 void loop() {
   atenderPuertoSerie();    // ordenes de la webapp por USB
   actualizarGPS();
+  actualizarHora();        // GPS si hay hora fresca; si no, el RTC
   actualizarLedRGB();      // color de la placa segun la pantalla activa
   actualizarLedSensor();   // destello con cada pulso del rodillo
 
@@ -2157,7 +2537,10 @@ void imprimir() {
   }
 
   // Con una prueba guardada la fecha/hora ya vienen del archivo
-  if (!imprimiendoGuardada) calcularHoraLocal();
+  if (!imprimiendoGuardada) {
+    if (horaValida) calcularHoraLocal();
+    else { localDia = localMes = localAnio = localHora = localMin = localSeg = 0; localDiaSemana = -1; }
+  }
 
   char buf[40];
   char num[10];
@@ -2302,7 +2685,7 @@ void construirCargaQR(char* dest, size_t tam) {
   }
 
   int n = snprintf(dest, tam, "TZ1*");
-  if (gpsFix) {
+  if (horaValida) {
     n += snprintf(dest + n, tam - n, "%02d%02d%02d*%02d%02d%02d*",
                   localDia, localMes, localAnio % 100,
                   localHora, localMin, localSeg);
@@ -2492,17 +2875,17 @@ void imprimirGrafica() {
 // por prueba caben del orden de 4000, muy por encima de lo previsible.
 // (fsListo se declara junto al resto de globales, antes de setup())
 
-// Sin cobertura GPS no hay fecha con la que nombrar el archivo, asi que se
-// recurre a un contador que sobrevive a los apagones.
+// Sin hora (ni GPS ni RTC) no hay fecha con la que nombrar el archivo, asi
+// que se recurre a un contador que sobrevive a los apagones.
 void nombreArchivoPrueba(char* destino, size_t tam) {
-  if (gpsFix) {
+  if (horaValida) {
     calcularHoraLocal();
     snprintf(destino, tam, "/%04d%02d%02d-%02d%02d%02d.csv",
              localAnio, localMes, localDia, localHora, localMin, localSeg);
   } else {
     uint32_t n = prefs.getULong("nprueba", 0) + 1;
     prefs.putULong("nprueba", n);
-    snprintf(destino, tam, "/SINGPS-%06lu.csv", (unsigned long)n);
+    snprintf(destino, tam, "/SINHORA-%06lu.csv", (unsigned long)n);
   }
 }
 
@@ -2518,14 +2901,17 @@ bool guardarPrueba() {
   char num[12];
   f.printf("agente,%s\n", nombreAgente[0] ? nombreAgente : "");
   f.printf("nota,%s\n", notaPrueba[0] ? notaPrueba : "");
-  if (gpsFix) {
+  if (horaValida) {
     f.printf("fecha,%02d/%02d/%04d\n", localDia, localMes, localAnio);
     f.printf("hora,%02d:%02d:%02d\n", localHora, localMin, localSeg);
-    dtostrf(gpsLat, 0, 5, num); f.printf("lat,%s\n", num);
-    dtostrf(gpsLon, 0, 5, num); f.printf("lon,%s\n", num);
   } else {
     f.println("fecha,");
     f.println("hora,");
+  }
+  if (gpsFix) {
+    dtostrf(gpsLat, 0, 5, num); f.printf("lat,%s\n", num);
+    dtostrf(gpsLon, 0, 5, num); f.printf("lon,%s\n", num);
+  } else {
     f.println("lat,");
     f.println("lon,");
   }
