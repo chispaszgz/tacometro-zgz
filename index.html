@@ -32,6 +32,7 @@
   button.principal{background:var(--acento);border-color:var(--acento);color:#fff}
   input{font:inherit;padding:7px 10px;border-radius:7px;border:1px solid var(--borde);
         background:var(--bg);color:var(--texto);width:100%}
+  input[type=checkbox]{width:auto;padding:0;vertical-align:middle;margin:0 4px 0 0}
   .rejilla{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px 20px}
   .dato{display:flex;justify-content:space-between;gap:12px;padding:5px 0;
         border-bottom:1px dotted var(--borde);font-size:14px}
@@ -137,9 +138,30 @@
     <div class="campo"><label for="fId">ID</label><input id="fId" maxlength="20"><button data-cmd="SETID" data-campo="fId">Guardar</button></div>
     <div class="campo"><label for="fAgente">Agente</label><input id="fAgente" maxlength="16"><button data-cmd="SETAG" data-campo="fAgente">Guardar</button></div>
     <div class="campo"><label for="fNota">Nota</label><input id="fNota" maxlength="22"><button data-cmd="SETNOTA" data-campo="fNota">Guardar</button></div>
-    <div class="campo"><label for="fMando">Mando BLE</label><input id="fMando" maxlength="17" placeholder="vacío = buscar AB Shutter3" spellcheck="false"><button data-cmd="SETMANDO" data-campo="fMando">Guardar</button></div>
-    <div class="dato"><span>Mando auxiliar</span><span id="vMando">—</span></div>
     <div class="dato"><span>Impresora seleccionada</span><span id="vImpresora">—</span></div>
+  </section>
+
+  <section id="panelMando" class="oculto">
+    <h2>Mando Bluetooth</h2>
+    <div class="dato"><span>Mando enlazado</span><span id="vMando">—</span></div>
+    <div class="nota" style="margin:10px 0">
+      Pulsa un botón del mando para despertarlo y busca. Si está enlazado con un
+      móvil, olvídalo allí antes: sólo atiende a un aparato a la vez. Mientras
+      busca, la pantalla del tacómetro se detiene unos segundos.
+    </div>
+    <div class="barra" style="margin-top:0">
+      <button id="btnBuscarMando" class="principal">Buscar mandos</button>
+      <label class="nota"><input type="checkbox" id="chkTodosBle"> mostrar todos los dispositivos</label>
+      <span id="estadoBusqueda" class="nota"></span>
+    </div>
+    <table id="tablaMandos" class="oculto" style="margin-top:12px">
+      <thead><tr><th>Nombre</th><th>Dirección</th><th>Señal</th><th></th></tr></thead>
+      <tbody id="cuerpoMandos"></tbody></table>
+    <div id="sinMandos" class="vacio oculto">No se ha encontrado ningún botón Bluetooth</div>
+    <div class="barra">
+      <button id="btnOlvidarMando">Olvidar mando (buscar AB Shutter3)</button>
+    </div>
+    <div class="campo" style="margin-top:12px"><label for="fMando">MAC a mano</label><input id="fMando" maxlength="17" placeholder="xx:xx:xx:xx:xx:xx" spellcheck="false"><button data-cmd="SETMANDO" data-campo="fMando">Guardar</button></div>
   </section>
 
   <section id="panelPruebas" class="oculto">
@@ -201,7 +223,7 @@ function estado(conectado, texto) {
   $("txtEstado").textContent = texto;
   $("btnConectar").disabled = conectado;
   $("btnDesconectar").disabled = !conectado;
-  for (const p of ["panelInfo", "panelCfg", "panelPruebas"])
+  for (const p of ["panelInfo", "panelCfg", "panelMando", "panelPruebas"])
     $(p).classList.toggle("oculto", !conectado);
 
   // El grabador abre el puerto por su cuenta y necesita tenerlo en exclusiva,
@@ -372,7 +394,80 @@ function pintarCfg(d) {
   $("fNota").value = d.nota || "";
   $("vImpresora").textContent = d.impresora === "cable" ? "Cable (serie TTL)" : "Bluetooth (BLE)";
   $("fMando").value = d.mando || "";
-  $("vMando").textContent = d.mandoConectado ? "conectado (" + (d.mando || "") + ")" : "sin conexión";
+  $("vMando").textContent = !d.mando ? "ninguno: se busca un «AB Shutter3»"
+    : d.mando + (d.mandoConectado ? " · conectado" : " · sin conexión");
+}
+
+// --- Mando Bluetooth --------------------------------------------------
+let ultimoRastreo = null;
+
+function pintarMandos() {
+  const r = ultimoRastreo;
+  if (!r) return;
+  const todos = $("chkTodosBle").checked;
+  // Primero los botones (HID), y dentro de cada grupo por intensidad de señal
+  const lista = r.disp.filter(d => todos || d.hid)
+    .sort((a, b) => (b.hid - a.hid) || (b.rssi - a.rssi));
+  const cuerpo = $("cuerpoMandos");
+  cuerpo.innerHTML = "";
+  for (const d of lista) {
+    const tr = document.createElement("tr");
+    const nombre = document.createElement("td");
+    nombre.textContent = d.nombre || "(sin nombre)";
+    if (!d.hid) nombre.style.color = "var(--suave)";
+    const mac = document.createElement("td"); mac.textContent = d.mac;
+    const rssi = document.createElement("td"); rssi.textContent = d.rssi + " dBm";
+    const acc = document.createElement("td"); acc.className = "acciones";
+    const b = document.createElement("button");
+    const esActual = d.mac === r.actual;
+    b.textContent = esActual ? "Enlazado" : "Enlazar";
+    b.disabled = esActual;
+    b.onclick = () => enlazarMando(d);
+    acc.append(b);
+    tr.append(nombre, mac, rssi, acc);
+    cuerpo.append(tr);
+  }
+  $("tablaMandos").classList.toggle("oculto", lista.length === 0);
+  $("sinMandos").classList.toggle("oculto", lista.length > 0);
+  $("sinMandos").textContent = r.conectado && !todos
+    ? "No hay otros botones a la vista (el mando enlazado está conectado y no se anuncia)"
+    : "No se ha encontrado ningún botón Bluetooth";
+}
+
+async function buscarMandos() {
+  const b = $("btnBuscarMando");
+  b.disabled = true;
+  $("estadoBusqueda").textContent = "Buscando… (5 s)";
+  try {
+    const r = await enviar("SCANMANDO", 15000);
+    if (!r.ok) throw new Error(r.error || "rechazado");
+    ultimoRastreo = r;
+    $("estadoBusqueda").textContent = r.disp.length + " dispositivos al alcance";
+    pintarMandos();
+  } catch (e) {
+    $("estadoBusqueda").textContent = "";
+    log("✗ " + e.message);
+  } finally { b.disabled = false; }
+}
+
+async function enlazarMando(d) {
+  try {
+    const r = await enviar("SETMANDO " + d.mac + " " + d.tipo);
+    if (!r.ok) throw new Error(r.error || "rechazado");
+    pintarCfg(r);
+    if (ultimoRastreo) { ultimoRastreo.actual = d.mac; pintarMandos(); }
+    log("✓ mando " + (d.nombre || d.mac) + " guardado: el tacómetro se conectará solo");
+  } catch (e) { log("✗ " + e.message); }
+}
+
+async function olvidarMando() {
+  try {
+    const r = await enviar("SETMANDO auto");
+    if (!r.ok) throw new Error(r.error || "rechazado");
+    pintarCfg(r);
+    if (ultimoRastreo) { ultimoRastreo.actual = ""; pintarMandos(); }
+    log("✓ mando olvidado");
+  } catch (e) { log("✗ " + e.message); }
 }
 
 function pintarPruebas(lista) {
@@ -597,6 +692,9 @@ $("btnRefrescar").onclick = refrescarTodo;
 $("btnListar").onclick = listar;
 $("btnTodas").onclick = descargarTodas;
 $("btnLimpiar").onclick = () => { $("consola").textContent = ""; };
+$("btnBuscarMando").onclick = buscarMandos;
+$("btnOlvidarMando").onclick = olvidarMando;
+$("chkTodosBle").onchange = pintarMandos;
 
 for (const b of document.querySelectorAll("button[data-cmd]")) {
   b.onclick = async () => {

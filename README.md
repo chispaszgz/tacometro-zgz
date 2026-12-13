@@ -44,7 +44,8 @@ almacenadas se conservan** al actualizar.
 | `CFG` | agente, nota y tipo de impresora |
 | `SETID` / `SETAG` / `SETNOTA` | escritura de esos campos |
 | `SETIMP cable|bluetooth` | elige la impresora |
-| `SETMANDO <mac>` | dirección BLE del mando auxiliar (AB Shutter3); `SETMANDO auto` o vacío lo busca por nombre |
+| `SCANMANDO` | rastrea 5 s y lista los dispositivos BLE (`hid` marca los botones) |
+| `SETMANDO <mac> [tipo]` | mando auxiliar (tipo 0 pública, 1 aleatoria); `SETMANDO auto` o vacío busca un AB Shutter3 |
 
 Las trazas de depuración del firmware salen por el mismo puerto, así que
 cualquier línea que no empiece por `{` debe ignorarse.

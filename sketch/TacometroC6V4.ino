@@ -376,7 +376,7 @@ char notaPrueba[MAX_NOTA + 1]     = "";
 // FW_VERSION la cambias tu en cada version publicada; PROTO_VERSION solo
 // cuando el formato de las respuestas JSON deje de ser compatible, para que
 // la webapp pueda avisar en vez de fallar de forma rara.
-#define FW_VERSION    "1.6.0"
+#define FW_VERSION    "1.7.0"
 #define PROTO_VERSION 1
 #define MAX_ID_DISP   20
 char idDispositivo[MAX_ID_DISP + 1] = "";
@@ -1924,8 +1924,11 @@ void mostrarPerifericos() {
 //   SETAG <texto>     cambia el agente
 //   SETNOTA <texto>   cambia la nota
 //   SETIMP <tipo>     cambia la impresora: "cable" o "bluetooth"
-//   SETMANDO <mac>    cambia la direccion BLE del mando auxiliar ("auto" o
-//                     vacio: buscarlo por nombre, "AB Shutter3")
+//   SCANMANDO         rastrea 5 s y lista los dispositivos BLE al alcance;
+//                     "hid" marca los que son botones/teclados (HID)
+//   SETMANDO <mac> [tipo]  cambia la direccion BLE del mando auxiliar; tipo
+//                     0 publica, 1 aleatoria ("auto" o vacio: buscarlo por
+//                     nombre, "AB Shutter3")
 //   I2C               rastrea el bus I2C y lista las direcciones que responden
 #define MAX_CMD 96
 
@@ -2091,6 +2094,37 @@ void cmdDel(const char* nombre) {
   Serial.println("}");
 }
 
+// Rastreo de dispositivos BLE para elegir el mando desde la consola web.
+// Bloquea el loop unos MANDO_SCAN_WEB_S segundos: solo se usa desde la web.
+#define MANDO_SCAN_WEB_S 5
+#define MANDO_SCAN_MAX   24
+void cmdScanMando() {
+  apartarMando();                          // que la tarea del mando no rastree a la vez
+  BLEScan* scan = BLEDevice::getScan();
+  scan->setActiveScan(true);
+  BLEScanResults* res = scan->start(MANDO_SCAN_WEB_S, false);
+  Serial.print("{\"ok\":true,\"cmd\":\"SCANMANDO\",\"actual\":"); jsonCadena(macMando);
+  Serial.printf(",\"conectado\":%s,\"disp\":[", mando.conectado() ? "true" : "false");
+  int n = 0;
+  for (int i = 0; res != nullptr && i < res->getCount() && n < MANDO_SCAN_MAX; i++) {
+    BLEAdvertisedDevice d = res->getDevice(i);
+    uint16_t ap = d.haveAppearance() ? d.getAppearance() : 0;
+    // HID: apariencia de la categoria 0x03C0-0x03CF o servicio 0x1812 anunciado
+    bool hid = (ap >= 0x03C0 && ap <= 0x03CF) ||
+               d.isAdvertisingService(BLEUUID((uint16_t)0x1812));
+    String mac = d.getAddress().toString(); mac.toLowerCase();
+    Serial.print(n ? ",{\"mac\":" : "{\"mac\":"); jsonCadena(mac.c_str());
+    Serial.print(",\"nombre\":"); jsonCadena(d.haveName() ? d.getName().c_str() : "");
+    Serial.printf(",\"tipo\":%u,\"rssi\":%d,\"hid\":%s}", d.getAddressType(), d.getRSSI(),
+                  hid ? "true" : "false");
+    n++;
+  }
+  Serial.println("]}");
+  scan->stop();
+  scan->clearResults();
+  liberarMando();
+}
+
 void cmdCfg() {
   Serial.print("{\"ok\":true,\"cmd\":\"CFG\",\"id\":"); jsonCadena(idDispositivo);
   Serial.print(",\"agente\":"); jsonCadena(nombreAgente);
@@ -2143,16 +2177,26 @@ void ejecutarComando(char* linea) {
     }
     Serial.println("]}");
   }
+  else if (!strcmp(linea, "SCANMANDO")) cmdScanMando();
   else if (!strcmp(linea, "SETMANDO")) {
     // Formato xx:xx:xx:xx:xx:xx; se guarda en minusculas. "auto" o vacio
     // borra la direccion y el mando se vuelve a buscar por nombre.
     for (char* q = arg; *q; q++) *q = tolower((unsigned char)*q);
     if (!strcmp(arg, "auto")) *arg = '\0';
-    if (*arg && !macValida(arg)) { respError("SETMANDO", "formato: xx:xx:xx:xx:xx:xx o auto"); return; }
+    // Tipo de direccion opcional tras la MAC (lo da SCANMANDO): asi se conecta
+    // directamente sin tener que rastrear
+    uint8_t tipoNuevo = TIPO_DIR_DESCONOCIDO;
+    char* sep = strchr(arg, ' ');
+    if (sep) {
+      *sep = '\0';
+      int t = atoi(sep + 1);
+      if (t == 0 || t == 1) tipoNuevo = (uint8_t)t;
+    }
+    if (*arg && !macValida(arg)) { respError("SETMANDO", "formato: xx:xx:xx:xx:xx:xx [0|1] o auto"); return; }
     bool cambia = strcmp(arg, macMando) != 0;
     strncpy(macMando, arg, sizeof(macMando) - 1);
     macMando[sizeof(macMando) - 1] = 0;
-    tipoDirMando = TIPO_DIR_DESCONOCIDO;  // se averigua rastreando
+    tipoDirMando = *arg ? tipoNuevo : TIPO_DIR_DESCONOCIDO;  // desconocido: se averigua rastreando
     prefs.putString("shutter", macMando);
     prefs.putUChar("shutterT", tipoDirMando);
     if (cambia) mando.desconectar();     // la tarea reconectara con la nueva
@@ -3063,28 +3107,28 @@ void ejecutarArranque() {
     restante = tiempoMaxArranque - (int)(tCol / 1000);
   }
 
-  // Pantalla
-  char buf[14];
+  // Pantalla: la misma cabecera que la de espera y el mensaje de la fase
+  // centrado en letra grande. Abajo, la velocidad (solo al acelerar) y la
+  // cuenta atras de la fase.
+  char buf[16];
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
-  const char* titulo = vmpColocado ? "ACELERA EL VMP" : "COLOCA EL VMP";
-  u8g2.drawStr((128 - u8g2.getStrWidth(titulo)) / 2, 10, titulo);
-  u8g2.drawFrame(0, 12, 128, 1);
+  u8g2.drawStr((128 - u8g2.getStrWidth("TACOMETRO VMP")) / 2, 9, "TACOMETRO VMP");
+  u8g2.drawFrame(0, 11, 128, 1);
 
+  u8g2.setFont(u8g2_font_7x14B_tf);
   if (!vmpColocado) {
-    u8g2.drawStr((128 - u8g2.getStrWidth("en los rodillos")) / 2, 36, "en los rodillos");
+    u8g2.drawStr((128 - u8g2.getStrWidth("Coloca el VMP")) / 2, 29, "Coloca el VMP");
+    u8g2.drawStr((128 - u8g2.getStrWidth("en los rodillos")) / 2, 45, "en los rodillos");
   } else {
-    u8g2.setFont(u8g2_font_logisoso24_tn);
-    u8g2.setCursor(5, 40);
-    u8g2.print(kmh, 1);
-    u8g2.setFont(u8g2_font_6x10_tf);
-    u8g2.drawStr(80, 37, "km/h");
+    u8g2.drawStr((128 - u8g2.getStrWidth("Acelera el VMP")) / 2, 37, "Acelera el VMP");
     u8g2.setFont(u8g2_font_5x7_tf);
-    u8g2.drawStr(0, 56, "para comenzar");
+    snprintf(buf, sizeof(buf), "%.1f km/h", kmh);
+    u8g2.drawStr(0, 63, buf);
   }
   u8g2.setFont(u8g2_font_5x7_tf);
   snprintf(buf, sizeof(buf), "%02ds", restante);      // cuenta atras de la fase
-  u8g2.drawStr(113, 56, buf);
+  u8g2.drawStr(128 - u8g2.getStrWidth(buf), 63, buf);
   u8g2.sendBuffer();
 }
 
