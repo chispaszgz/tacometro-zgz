@@ -266,6 +266,9 @@ void actualizarLedSensor() {
 //   1 = lista los dispositivos BLE al alcance
 //   2 = ademas conecta con la impresora y vuelca su arbol de servicios GATT
 //   3 = ademas imprime un ticket de prueba con datos ficticios
+#ifndef DIAG_MANDO
+#define DIAG_MANDO 0       // 1: vuelca el mapa HID y cada informe del mando
+#endif
 #ifndef DIAGNOSTICO_BLE
 #define DIAGNOSTICO_BLE 0
 #endif
@@ -376,7 +379,7 @@ char notaPrueba[MAX_NOTA + 1]     = "";
 // FW_VERSION la cambias tu en cada version publicada; PROTO_VERSION solo
 // cuando el formato de las respuestas JSON deje de ser compatible, para que
 // la webapp pueda avisar en vez de fallar de forma rara.
-#define FW_VERSION    "1.7.0"
+#define FW_VERSION    "1.7.1"
 #define PROTO_VERSION 1
 #define MAX_ID_DISP   20
 char idDispositivo[MAX_ID_DISP + 1] = "";
@@ -820,6 +823,7 @@ uint8_t tipoDirMando = TIPO_DIR_DESCONOCIDO; // 0 publica, 1 aleatoria
 
 // Donde van los botones dentro de los informes, segun el Report Map
 #define MANDO_MAX_CAMPOS   6
+#define MANDO_MAPA_MAX     256    // Report Map que se guarda en la NVS
 #define MANDO_MAX_INFORMES 8
 #define BOTON_SUBIR 1
 #define BOTON_BAJAR 2
@@ -1012,8 +1016,8 @@ void MandoBLE::alRecibir(BLERemoteCharacteristic* chr, uint8_t* d, size_t len, b
   int id = -1;
   for (int k = 0; k < _nInformes; k++) if (_handles[k] == h) id = _ids[k];
 
-#if DIAGNOSTICO_BLE >= 1
-  Serial.printf("[MANDO] informe id %d:", id);
+#if DIAGNOSTICO_BLE >= 1 || DIAG_MANDO
+  Serial.printf("[MANDO] informe h%u id %d:", h, id);
   for (size_t k = 0; k < len; k++) Serial.printf(" %02X", d[k]);
   Serial.println();
 #endif
@@ -1039,13 +1043,15 @@ void MandoBLE::alRecibir(BLERemoteCharacteristic* chr, uint8_t* d, size_t len, b
   }
 
   // Sin mapa interpretable: heuristica sobre informes cortos (los de teclado,
-  // de 8 bytes, se ignoran)
+  // de 8 bytes, se ignoran). Mapas de bits conocidos: bit0/bit1 (generico) y
+  // bit5 = subir / bit4 = bajar (AB Shutter3, verificado el 13/12/2026:
+  // informe ID 3 de 1 byte, 0x20 boton grande, 0x10 boton pequeño).
   if (_nCampos == 0 && len >= 1 && len <= 4) {
     tocaSubir = tocaBajar = true;
     uint16_t v16 = d[0] | (len >= 2 ? d[1] << 8 : 0);
     if      (v16 == MANDO_USO_SUBIR) subir = true;
     else if (v16 == MANDO_USO_BAJAR) bajar = true;
-    else { subir = d[0] & 0x01; bajar = d[0] & 0x02; }
+    else { subir = d[0] & 0x21; bajar = d[0] & 0x12; }
   }
 
   if (tocaSubir) cambiarSubir(subir);
@@ -1131,10 +1137,36 @@ bool MandoBLE::conectar(uint32_t timeoutMs) {
   BLERemoteService* svc = _cli->getService(BLEUUID(String(UUID_HID_SVC)));
   if (svc == nullptr) { Serial.println("[MANDO] sin servicio HID"); _cli->disconnect(); return false; }
 
+  // Report Map: se reintenta, porque justo tras emparejar la lectura puede
+  // volver vacia. Si aun asi falla, se usa el ultimo bueno guardado en la NVS
+  // para esta misma direccion; sin el, los botones no se reconocerian.
   BLERemoteCharacteristic* mapa = svc->getCharacteristic(BLEUUID((uint16_t)0x2A4B));
   if (mapa) {
-    String v = mapa->readValue();
-    analizarMapa((const uint8_t*)v.c_str(), v.length());
+    String v;
+    for (int intento = 0; intento < 3 && _nCampos == 0; intento++) {
+      if (intento) delay(300);
+      v = mapa->readValue();
+      analizarMapa((const uint8_t*)v.c_str(), v.length());
+    }
+    bool yaGuardado = prefs.getString("shutterMapDe", "") == String(macMando) &&
+                      prefs.getBytesLength("shutterMap") == v.length();
+    if (_nCampos > 0 && v.length() <= MANDO_MAPA_MAX && !yaGuardado) {
+      prefs.putBytes("shutterMap", v.c_str(), v.length());
+      prefs.putString("shutterMapDe", macMando);
+    } else if (_nCampos == 0 && prefs.getString("shutterMapDe", "") == String(macMando)) {
+      uint8_t copia[MANDO_MAPA_MAX];
+      size_t n = prefs.getBytes("shutterMap", copia, sizeof(copia));
+      analizarMapa(copia, n);
+      Serial.printf("[MANDO] mapa HID no legible: se usa el guardado (%d campos)\n", _nCampos);
+    }
+#if DIAG_MANDO
+    Serial.printf("[MANDO] report map %u B:", v.length());
+    for (size_t k = 0; k < v.length(); k++) Serial.printf(" %02X", (uint8_t)v[k]);
+    Serial.println();
+    for (int k = 0; k < _nCampos; k++)
+      Serial.printf("[MANDO] campo id %u bit %u tam %u cuenta %u base %ld boton %u\n", _campos[k].id,
+                    _campos[k].bit, _campos[k].tam, _campos[k].cuenta, (long)_campos[k].base, _campos[k].boton);
+#endif
   }
 
   std::map<uint16_t, BLERemoteCharacteristic*>* cars = svc->getCharacteristicsByHandle();
@@ -1149,6 +1181,9 @@ bool MandoBLE::conectar(uint32_t timeoutMs) {
     if (ref) { String r = ref->readValue(); if (r.length() >= 1) id = (uint8_t)r[0]; }
     _handles[_nInformes] = chr->getHandle();
     _ids[_nInformes] = id;
+#if DIAG_MANDO
+    Serial.printf("[MANDO] informe h%u -> id %u (ref %s)\n", chr->getHandle(), id, ref ? "si" : "no");
+#endif
     _nInformes++;
     chr->registerForNotify(MandoBLE::alRecibir);
   }
